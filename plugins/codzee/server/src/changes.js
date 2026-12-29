@@ -105,8 +105,8 @@ function chunkPaths(chunk) {
 
 const LINK_MODES = new Set(["120000", "160000"]);
 
-// Changed paths between two points, without symlinks and submodules.
-async function changedPaths(repo, from, to) {
+// Changed paths between two points; `link` marks symlinks and submodules.
+async function changedEntries(repo, from, to) {
   const range = [from, ...(to ? [to] : []), "--"];
   const numstat = await git(repo, ["diff", "--numstat", "-z", ...DIFF, ...range]);
   const raw = await git(repo, ["diff", "--raw", "-z", ...DIFF, ...range]);
@@ -124,10 +124,12 @@ async function changedPaths(repo, from, to) {
   for (const entry of text(numstat).split("\0")) {
     if (!entry) continue;
     const m = entry.match(/^(\S+)\t(\S+)\t([\s\S]+)$/);
-    if (m && !links.has(m[3])) out.push({ path: m[3], binary: m[1] === "-" && m[2] === "-" });
+    if (m) out.push({ path: m[3], binary: m[1] === "-" && m[2] === "-", link: links.has(m[3]) });
   }
   return out;
 }
+
+const changedPaths = async (repo, from, to) => (await changedEntries(repo, from, to)).filter((f) => !f.link);
 
 async function diffText(repo, from, to) {
   const r = await git(repo, ["diff", ...DIFF, from, ...(to ? [to] : []), "--"]);
@@ -207,12 +209,15 @@ async function isTextFile(abs) {
   }
 }
 
-async function untrackedFiles(repo) {
+async function untrackedPaths(repo) {
   const r = await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]);
   if (r.code !== 0) throw new ChangeError(CANT_READ);
+  return text(r).split("\0").filter(Boolean);
+}
+
+async function untrackedFiles(repo) {
   const out = [];
-  for (const p of text(r).split("\0")) {
-    if (!p) continue;
+  for (const p of await untrackedPaths(repo)) {
     try {
       if (await isTextFile(path.join(repo.root, p))) out.push(p);
     } catch {}
@@ -306,9 +311,7 @@ export async function collectChanges(dir, scope) {
     diff += newFileDiff(p, c);
   }
   if (diff.length > MAX_DIFF_CHARS) {
-    throw new ChangeError(
-      `These changes are too large to review (over ${MAX_DIFF_CHARS.toLocaleString("en-US")} characters of diff). Review fewer files at a time.`
-    );
+    throw tooLargeDiff();
   }
 
   const files = [];
@@ -333,6 +336,90 @@ export async function collectChanges(dir, scope) {
     throw new ChangeError("These changes are too large to send for review (over 5 MB). Review fewer files at a time.");
   }
   return { root: repo.root, input, leftOut };
+}
+
+const tooLargeDiff = () =>
+  new ChangeError(
+    `These changes are too large to review (over ${MAX_DIFF_CHARS.toLocaleString("en-US")} characters of diff). Review fewer files at a time.`
+  );
+
+/**
+ * The changes for a review by Claude in the user's own session: the same scopes and the same
+ * files left out as collectChanges. Only reads the repository; nothing is sent anywhere.
+ * Works without a remote, except for the commits of a branch (there is nothing to compare with).
+ * Returns { root, scope, note, files, diff, skipped: { secrets, binaries, symlinks, unreadable }, editedSince }.
+ */
+export async function collectLocalChanges(dir, wanted) {
+  if (!SCOPES.includes(wanted)) throw new ChangeError(`Unknown scope "${wanted}". Use all, committed or uncommitted.`);
+  const repo = await openRepo(dir);
+  const head = await git(repo, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (head.code !== 0) throw new ChangeError(NO_COMMITS);
+
+  let scope = wanted;
+  let note;
+  if (scope !== "uncommitted" && (await remotes(repo)).length === 0) {
+    if (scope === "committed") {
+      throw new ChangeError(`${NO_REMOTE}, so there is no default branch to compare the commits with. Review uncommitted changes instead.`);
+    }
+    scope = "uncommitted";
+    note = `${NO_REMOTE}, so only the uncommitted changes are reviewed.`;
+  }
+  const from = scope === "uncommitted" ? "HEAD" : await mergeBase(repo);
+  const to = scope === "committed" ? "HEAD" : undefined;
+
+  const files = [];
+  const skipped = { secrets: [], binaries: [], symlinks: [], unreadable: [] };
+  const changed = await changedEntries(repo, from, to);
+  for (const f of changed) {
+    if (isSecretPath(f.path)) skipped.secrets.push(f.path);
+    else if (f.link) skipped.symlinks.push(f.path);
+    else if (f.binary) skipped.binaries.push(f.path);
+    else files.push(f.path);
+  }
+  let diff = await diffText(repo, from, to);
+
+  const untracked = scope === "committed" ? [] : await untrackedPaths(repo);
+  for (const p of untracked) {
+    // By name first, so a file that looks like a secret is never opened.
+    if (isSecretPath(p)) {
+      skipped.secrets.push(p);
+      continue;
+    }
+    const st = await fs.lstat(path.join(repo.root, p)).catch(() => null);
+    if (st?.isSymbolicLink()) {
+      skipped.symlinks.push(p);
+      continue;
+    }
+    const content = await readWorkingFile(repo.root, p);
+    if (content === null) {
+      skipped.unreadable.push(p);
+      continue;
+    }
+    if (content === "skip") {
+      skipped.binaries.push(p);
+      continue;
+    }
+    files.push(p);
+    diff += newFileDiff(p, content);
+  }
+  if (diff.length > MAX_DIFF_CHARS) throw tooLargeDiff();
+  for (const list of [files, ...Object.values(skipped)]) list.sort();
+
+  if (files.length === 0) {
+    const left = Object.values(skipped).flat();
+    if (left.length > 0) {
+      throw new ChangeError(`${NOTHING}. Skipped (secrets, binary files, symlinks or unreadable files): ${left.join(", ")}.`);
+    }
+    throw new ChangeError({ all: NOTHING, committed: NOTHING_COMMITTED, uncommitted: NOTHING_UNCOMMITTED }[scope]);
+  }
+
+  // For committed changes the files on disk may have moved on since the commit.
+  let editedSince = [];
+  if (scope === "committed") {
+    const dirty = new Set((await changedEntries(repo, "HEAD")).map((f) => f.path));
+    editedSince = files.filter((p) => dirty.has(p));
+  }
+  return { root: repo.root, scope, note, files, diff, skipped, editedSince };
 }
 
 /**

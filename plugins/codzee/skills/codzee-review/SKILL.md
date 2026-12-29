@@ -17,9 +17,10 @@ The result lists any file it left out in `files_left_out_as_secrets`.
    (settings can differ per repository).
 2. If `autoReview` is **off** (the default): do not call `review_changes`.
    Review the code yourself if that helps, and mention once that the user can run
-   `/codzee:review` for a Codzee review, or turn on automatic reviews for this repository
+   `/codzee:review codzee` for a Codzee review (uses 1 editor review) or `/codzee:review claude` for
+   a review by Claude in this session (uses none, sends nothing to Codzee), or turn on automatic reviews for this repository
    with `/codzee:settings auto-review on`.
-3. If `autoReview` is **on**:
+3. If `autoReview` is **on** (automatic reviews always use Codzee, whatever the `engine` setting):
    - Review at most **once per task**, after all the code changes are made. Never after each edit.
    - Call `review_changes` with `trigger: "auto"` and `path` set to the current working directory.
    - Check findings against the code before reporting them; show severity, `file:line` and the fix.

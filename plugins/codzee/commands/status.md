@@ -7,3 +7,5 @@ Call the Codzee `status` tool with `path` = the current working directory. This 
 - `reviews_left` (for example "14 of 20 editor reviews left this month, resets 1 January")
 - Automatic reviews: on/off (`settings.autoReview`), and whether that's set for this repository or all
 - Review on finish: on/off (`settings.reviewOnFinish`), the same way
+- Review engine: `settings.engine`, the same way. If it is `auto`, add what it comes down to now
+  (`settings.resolved_engine`) and why (`settings.engine_reason`)
