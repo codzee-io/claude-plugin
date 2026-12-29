@@ -55,14 +55,20 @@ export function clearToken() {
 
 // Settings ----------------------------------------------------------------
 // Each option can be set for one repository or for all repositories.
-// A repository's own value wins; otherwise the all-repositories value; otherwise off.
+// A repository's own value wins; otherwise the all-repositories value; otherwise the default.
 const settingsFile = () => path.join(HOME, "settings.json");
-const OPTIONS = ["autoReview", "reviewOnFinish"];
+export const ENGINES = ["auto", "claude", "codzee"];
+const isBoolean = (v) => typeof v === "boolean";
+const OPTIONS = {
+  autoReview: { fallback: false, valid: isBoolean },
+  reviewOnFinish: { fallback: false, valid: isBoolean },
+  engine: { fallback: "codzee", valid: (v) => ENGINES.includes(v) },
+};
 
 function readSettings() {
   const s = readJSON(settingsFile(), {});
   const all = {};
-  for (const o of OPTIONS) if (typeof s[o] === "boolean") all[o] = s[o];
+  for (const [o, { valid }] of Object.entries(OPTIONS)) if (valid(s[o])) all[o] = s[o];
   const repos = s.repos && typeof s.repos === "object" ? s.repos : {};
   return { all, repos };
 }
@@ -73,15 +79,15 @@ export function getSettings(root = null) {
   const own = (root && repos[root]) || {};
   const out = {};
   const source = {};
-  for (const o of OPTIONS) {
-    if (typeof own[o] === "boolean") {
+  for (const [o, { fallback, valid }] of Object.entries(OPTIONS)) {
+    if (valid(own[o])) {
       out[o] = own[o];
       source[o] = "this repository";
-    } else if (typeof all[o] === "boolean") {
+    } else if (valid(all[o])) {
       out[o] = all[o];
       source[o] = "all repositories";
     } else {
-      out[o] = false;
+      out[o] = fallback;
       source[o] = "default";
     }
   }
@@ -92,7 +98,7 @@ export function getSettings(root = null) {
 export function updateSettings(patch, root = null) {
   const { all, repos } = readSettings();
   const target = root ? { ...(repos[root] || {}) } : all;
-  for (const o of OPTIONS) if (typeof patch[o] === "boolean") target[o] = patch[o];
+  for (const [o, { valid }] of Object.entries(OPTIONS)) if (valid(patch[o])) target[o] = patch[o];
   if (root) repos[root] = target;
   writeJSON(settingsFile(), { ...all, repos });
   return getSettings(root);

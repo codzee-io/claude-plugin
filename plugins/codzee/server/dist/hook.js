@@ -35,11 +35,17 @@ function getToken() {
   }
 }
 var settingsFile = () => path.join(HOME, "settings.json");
-var OPTIONS = ["autoReview", "reviewOnFinish"];
+var ENGINES = ["auto", "claude", "codzee"];
+var isBoolean = (v) => typeof v === "boolean";
+var OPTIONS = {
+  autoReview: { fallback: false, valid: isBoolean },
+  reviewOnFinish: { fallback: false, valid: isBoolean },
+  engine: { fallback: "codzee", valid: (v) => ENGINES.includes(v) }
+};
 function readSettings() {
   const s = readJSON(settingsFile(), {});
   const all = {};
-  for (const o of OPTIONS) if (typeof s[o] === "boolean") all[o] = s[o];
+  for (const [o, { valid }] of Object.entries(OPTIONS)) if (valid(s[o])) all[o] = s[o];
   const repos = s.repos && typeof s.repos === "object" ? s.repos : {};
   return { all, repos };
 }
@@ -48,15 +54,15 @@ function getSettings(root = null) {
   const own = root && repos[root] || {};
   const out = {};
   const source = {};
-  for (const o of OPTIONS) {
-    if (typeof own[o] === "boolean") {
+  for (const [o, { fallback, valid }] of Object.entries(OPTIONS)) {
+    if (valid(own[o])) {
       out[o] = own[o];
       source[o] = "this repository";
-    } else if (typeof all[o] === "boolean") {
+    } else if (valid(all[o])) {
       out[o] = all[o];
       source[o] = "all repositories";
     } else {
-      out[o] = false;
+      out[o] = fallback;
       source[o] = "default";
     }
   }
@@ -176,7 +182,7 @@ function chunkPaths(chunk) {
   return m ? [m[1], m[2]] : [];
 }
 var LINK_MODES = /* @__PURE__ */ new Set(["120000", "160000"]);
-async function changedPaths(repo, from, to) {
+async function changedEntries(repo, from, to) {
   const range = [from, ...to ? [to] : [], "--"];
   const numstat = await git(repo, ["diff", "--numstat", "-z", ...DIFF, ...range]);
   const raw = await git(repo, ["diff", "--raw", "-z", ...DIFF, ...range]);
@@ -194,10 +200,11 @@ async function changedPaths(repo, from, to) {
   for (const entry of text(numstat).split("\0")) {
     if (!entry) continue;
     const m = entry.match(/^(\S+)\t(\S+)\t([\s\S]+)$/);
-    if (m && !links.has(m[3])) out.push({ path: m[3], binary: m[1] === "-" && m[2] === "-" });
+    if (m) out.push({ path: m[3], binary: m[1] === "-" && m[2] === "-", link: links.has(m[3]) });
   }
   return out;
 }
+var changedPaths = async (repo, from, to) => (await changedEntries(repo, from, to)).filter((f) => !f.link);
 async function diffText(repo, from, to) {
   const r = await git(repo, ["diff", ...DIFF, from, ...to ? [to] : [], "--"]);
   if (r.code !== 0) throw new ChangeError(CANT_READ);
@@ -268,12 +275,14 @@ async function isTextFile(abs) {
     await fh.close();
   }
 }
-async function untrackedFiles(repo) {
+async function untrackedPaths(repo) {
   const r = await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]);
   if (r.code !== 0) throw new ChangeError(CANT_READ);
+  return text(r).split("\0").filter(Boolean);
+}
+async function untrackedFiles(repo) {
   const out = [];
-  for (const p of text(r).split("\0")) {
-    if (!p) continue;
+  for (const p of await untrackedPaths(repo)) {
     try {
       if (await isTextFile(path2.join(repo.root, p))) out.push(p);
     } catch {
@@ -350,9 +359,7 @@ async function collectChanges(dir, scope) {
     diff += newFileDiff(p, c);
   }
   if (diff.length > MAX_DIFF_CHARS) {
-    throw new ChangeError(
-      `These changes are too large to review (over ${MAX_DIFF_CHARS.toLocaleString("en-US")} characters of diff). Review fewer files at a time.`
-    );
+    throw tooLargeDiff();
   }
   const files = [];
   for (const p of toSend) {
@@ -375,6 +382,9 @@ async function collectChanges(dir, scope) {
   }
   return { root: repo.root, input, leftOut };
 }
+var tooLargeDiff = () => new ChangeError(
+  `These changes are too large to review (over ${MAX_DIFF_CHARS.toLocaleString("en-US")} characters of diff). Review fewer files at a time.`
+);
 async function fingerprint(dir) {
   const repo = await openRepo(dir);
   const h = crypto2.createHash("sha256");
@@ -419,7 +429,7 @@ function safeOrigin(value, fallback) {
 var API_URL = safeOrigin(process.env.CODZEE_API_URL, DEFAULT_API);
 var WEB_URL = safeOrigin(process.env.CODZEE_WEB_URL, DEFAULT_WEB);
 var SIGNIN_SCHEME = /^[a-z][a-z0-9+.-]{0,40}$/.test(process.env.CODZEE_SIGNIN_SCHEME ?? "") ? process.env.CODZEE_SIGNIN_SCHEME : "claude-code";
-var VERSION = "1.1.3";
+var VERSION = "1.2.0";
 
 // src/api.js
 var NOT_SIGNED_IN = "Not signed in to Codzee. Run /codzee:login to sign in.";
