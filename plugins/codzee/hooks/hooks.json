@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/dist/hook.js\" prompt",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/server/dist/hook.js", "prompt"],
             "timeout": 30
           }
         ]
@@ -18,7 +19,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/dist/hook.js\" tool",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/server/dist/hook.js", "tool"],
             "timeout": 10
           }
         ]
@@ -29,7 +31,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/server/dist/hook.js\" stop",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/server/dist/hook.js", "stop"],
             "timeout": 180
           }
         ]
