@@ -110,7 +110,7 @@ test("every edit tool and shell tool in hooks.json counts, PowerShell too", asyn
   }
 });
 
-test("a /codzee:fix task uses no review, and Claude isn't asked to announce one", async (t) => {
+test("a /codzee:fix task uses no review, and Claude is told not to announce one", async (t) => {
   const s = await setup(t);
   assert.equal((await s.run("prompt", { prompt: "/codzee:fix minor" })).out, FIXING);
   s.edit("fixed");
@@ -123,6 +123,18 @@ test("a /codzee:fix task uses no review, and Claude isn't asked to announce one"
   await s.patch("Write");
   await s.run("stop");
   assert.deepEqual(s.codzee.started()[0].body.files.map((x) => x.path), ["other.js"]);
+});
+
+test("a fix after a stopped fix goes on with it: still not reviewed, and not announced", async (t) => {
+  const s = await setup(t);
+  await s.run("prompt", { prompt: "/codzee:fix" });
+  s.edit("fixed");
+  await s.patch(); // the user stops the fix here: no Stop
+  assert.equal((await s.run("prompt", { prompt: "/codzee:fix" })).out, FIXING);
+  s.edit("fixed again");
+  await s.patch();
+  assert.equal((await s.run("stop")).out, "");
+  assert.equal(s.codzee.started().length, 0);
 });
 
 test("a fix stopped before its end isn't reviewed with the next task, which is announced and reviewed", async (t) => {

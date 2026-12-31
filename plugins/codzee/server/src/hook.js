@@ -1,7 +1,8 @@
 // Hooks for "review on finish" (off by default; can be turned on per repository).
 //
 //   node hook.js prompt   UserPromptSubmit: remember the working tree (and HEAD) when a task starts,
-//                         and ask Claude to say in its answer that a review follows if it changes files.
+//                         and ask Claude to say in its answer that a review follows if it changes files
+//                         (on a /codzee:fix, which isn't reviewed, tell it not to).
 //   node hook.js tool     PostToolUse: remember that Claude itself edited files or ran a command.
 //   node hook.js stop     Stop: if Claude changed code during the task, run ONE Codzee review
 //                         of the files the task changed, and show a short list of findings.
