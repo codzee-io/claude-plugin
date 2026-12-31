@@ -8,7 +8,7 @@
   },
   "homepage": "https://codzee.io",
   "icon": "./.claude-plugin/icon.png",
-  "repository": "https://github.com/codzee-io/claude-plugins",
+  "repository": "https://github.com/codzee-io/claude-plugin",
   "license": "MIT",
   "keywords": [
     "code-review",

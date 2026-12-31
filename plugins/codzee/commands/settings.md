@@ -21,7 +21,7 @@ settings, and explain in one line each:
 - **Review on finish**: when a task in which Claude changed code finishes, Codzee reviews the
   files that task changed once (including any commits Claude made) and shows a short list of the
   findings on the lines it changed. `/codzee:show` shows them in full. Never after each edit, never
-  for changes you made before the task, never for a branch switch or pull, never twice for the same
+  for changes you made before the task (unless Claude commits them), never for a branch switch or pull, never twice for the same
   changes. If the review takes more than about 2 minutes, `/codzee:show` shows it later.
 
 Both are off by default, because each review uses one of your monthly editor reviews
