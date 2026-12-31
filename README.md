@@ -60,8 +60,8 @@ Each can be turned on for one repository, or for all of them with `everywhere`
   task changed (findings elsewhere in those files are counted, and `/codzee:show` lists them all).
   Claude ends its answer with a line saying the review is running, since the findings arrive about a
   minute after it answers. Never after each edit, never for changes you made before the task, never
-  for a branch switch or pull, never twice for the same changes. You decide whether to run
-  `/codzee:fix`. If the review takes more than about 2 minutes, `/codzee:show` shows it later.
+  for a branch switch or pull, never twice for the same changes, and never for the fixes
+  `/codzee:fix` makes. You decide whether to run `/codzee:fix`. If the review takes more than about 2 minutes, `/codzee:show` shows it later.
 
 ## What is sent
 
@@ -95,7 +95,7 @@ Settings → Your account.
 
 - Node.js 18 or newer, and git, on your `PATH`
 - A Codzee account and workspace; the repository must be connected to Codzee
-  (found from the `origin` or `upstream` remote)
+  (found from its git remotes: `origin` first, then `upstream`, then any other)
 
 ## Development
 

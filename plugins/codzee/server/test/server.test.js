@@ -73,6 +73,15 @@ test("a path is optional (Claude Code starts the server in the project), but mus
   assert.ok(!(await s.call("get_settings", {})).error);
 });
 
+test("without a path, a review and get_review use the folder Claude Code started the server in", async (t) => {
+  const root = changedRepo(t);
+  const s = await startServer(t, { signedIn: true, answers: REVIEWS, cwd: root });
+  const r = (await s.call("review_changes", { trigger: "user" })).json();
+  assert.equal(r.status, "done");
+  assert.deepEqual((await s.call("get_review", {})).json().findings, [FINDING]);
+  await s.client.close(); // before the folder it runs in is removed (Windows can't remove it before)
+});
+
 test("a Codzee review: secrets stay here, and the same changes are never sent twice", async (t) => {
   const s = await startServer(t, { signedIn: true, answers: REVIEWS });
   const root = changedRepo(t);

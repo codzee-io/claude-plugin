@@ -17,8 +17,11 @@ import { COMING } from "./hook-text.js";
 // How long the end of a task may wait for the review. After that the user is told
 // the review is still running and how to see it later. hooks.json allows 180 s.
 const WAIT_MS = Math.min(Number(process.env.CODZEE_FINISH_WAIT_MS) || 120_000, 170_000);
-// Claude edits files with these tools; Bash runs shell commands.
+// Claude edits files with these tools, and runs shell commands with Bash (PowerShell on Windows).
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
+// /codzee:fix uses no review: the changes it makes don't start one either.
+const FIX_COMMAND = /^\s*\/codzee:fix\b/;
 
 async function readStdin() {
   let data = "";
@@ -56,10 +59,12 @@ async function main() {
   if (event === "prompt") {
     const running = getTurn(session);
     const keep = running && running.root === repo.root && running.files && (running.edited || running.ranBash);
-    if (!keep) saveTurn(session, { ...baseline(await snapshot(cwd)), edited: false, ranBash: false, startedAt: Date.now() });
-    // Claude adds this output to its context. Not while the account has no reviews left (known
-    // from the last time Codzee reported the usage): no review would follow.
-    if (!noReviewsLeft(token)) await new Promise((r) => process.stdout.write(COMING, r));
+    const fixing = FIX_COMMAND.test(String(input.prompt ?? ""));
+    if (!keep) saveTurn(session, { ...baseline(await snapshot(cwd)), edited: false, ranBash: false, fixing, startedAt: Date.now() });
+    else if (fixing && !running.fixing) saveTurn(session, { ...running, fixing });
+    // Claude adds this output to its context. Not for a fix, and not while the account has no
+    // reviews left (known from the last time Codzee reported the usage): no review would follow.
+    if (!fixing && !noReviewsLeft(token)) await new Promise((r) => process.stdout.write(COMING, r));
     return;
   }
 
@@ -69,20 +74,21 @@ async function main() {
   if (event === "tool") {
     const name = input.tool_name;
     if (EDIT_TOOLS.has(name)) turn.edited = true;
-    else if (name === "Bash") turn.ranBash = true;
+    else if (SHELL_TOOLS.has(name)) turn.ranBash = true;
     else return;
     saveTurn(session, turn);
     return;
   }
 
-  if (event !== "stop" || input.stop_hook_active) return;
+  if (event !== "stop") return;
 
   // Only a task in which Claude edited files or ran commands (a command can write files too).
   if (!turn.edited && !turn.ranBash) return;
   const task = await changedByTask(cwd, turn, turn.startedAt ?? turn.at ?? Date.now());
   // Whatever happens next, the end of this task is the start of the next one.
   saveTurn(session, { ...baseline(task.now), edited: false, ranBash: false, startedAt: Date.now() });
-  if (task.unknownStart || task.paths.length === 0) return;
+  // A /codzee:fix task: its changes are the fixes of a review, and fixing uses no review.
+  if (turn.fixing || task.unknownStart || task.paths.length === 0) return;
 
   // Commits made during the task are only in "all"; otherwise the uncommitted changes.
   const scope = task.committed ? "all" : "uncommitted";

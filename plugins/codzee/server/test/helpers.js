@@ -76,15 +76,15 @@ export const filesIn = (dir) =>
     return e.isDirectory() ? filesIn(p) : [fs.readFileSync(p, "utf8")];
   });
 
-/** Starts the built server as Claude does: from the plugin's folder, with few variables. */
-export async function startServer(t, { answers, signedIn = false } = {}) {
+/** Starts the built server with few variables, in `cwd` (Claude Code starts it in the project folder). */
+export async function startServer(t, { answers, signedIn = false, cwd = PLUGIN } = {}) {
   const codzee = await fakeCodzee(t, answers);
   const home = tempDir(t, "codzee-home-");
   if (signedIn) fs.writeFileSync(path.join(home, "token"), TOKEN);
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ["./server/dist/index.js"],
-    cwd: PLUGIN,
+    args: [path.join(PLUGIN, "server", "dist", "index.js")],
+    cwd,
     stderr: "pipe",
     env: {
       PATH: process.env.PATH,

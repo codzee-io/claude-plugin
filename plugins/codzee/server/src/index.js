@@ -286,7 +286,11 @@ async function waitForConnect(pending, wait) {
       throw new ReviewError(r.message);
     }
     if (wait.cancelled && !ownsPending(pending.deviceCode)) {
-      throw new ReviewError("A newer sign-in was started. Call wait_for_sign_in again to wait for it.");
+      throw new ReviewError(
+        getPendingSignIn()
+          ? "A newer sign-in was started. Call wait_for_sign_in again to wait for it."
+          : "A newer sign-in was started. Follow its steps instead."
+      );
     }
     if (Date.now() >= pending.expiresAt) {
       clearOwnPending(pending.deviceCode);
@@ -309,6 +313,7 @@ server.registerTool(
     inputSchema: { code: z.string().min(1).describe("The sign-in code (or the full link) shown on the Codzee page") },
   },
   handle(async ({ code }) => {
+    if (activeWait) activeWait.cancelled = true; // a device sign-in still waiting stops
     const parsed = parseCode(code);
     if (!parsed) throw new ReviewError("That doesn't look like a Codzee sign-in code. Copy it again from the Codzee page.");
     const res = await api.exchange(parsed, deviceName());

@@ -30,7 +30,7 @@ async function setup(t, { on = { reviewOnFinish: true }, signedIn = true, review
       child.on("close", (code) => resolve(event === "prompt" ? { code, out } : { code, out, message: out ? JSON.parse(out).systemMessage : undefined, keys: out ? Object.keys(JSON.parse(out)) : [] }));
       child.stdin.end(JSON.stringify({ session_id: "s1", turn_id: "t1", cwd: root, ...more }));
     });
-  const patch = () => run("tool", { tool_name: "Edit", tool_input: { command: "*** Begin Patch\n*** End Patch" } });
+  const patch = (tool = "Edit") => run("tool", { tool_name: tool, tool_input: { file_path: "app.js" } });
   const shell = () => run("tool", { tool_name: "Bash", tool_input: { command: "sed -i x" } });
   return { codzee, home, root, run, patch, shell, prompt: () => run("prompt"), edit: (text) => write(root, "app.js", `one\n${text}\nthree\n`) };
 }
@@ -92,6 +92,41 @@ test("Claude isn't asked to announce a review while the account has no reviews l
   assert.equal((await s.prompt()).out, "");
   fs.writeFileSync(path.join(s.home, "token"), TOKEN.slice(0, -1) + (TOKEN.endsWith("a") ? "b" : "a"));
   assert.equal((await s.prompt()).out, COMING);
+});
+
+test("every edit tool and shell tool in hooks.json counts, PowerShell too", async (t) => {
+  const matcher = JSON.parse(fs.readFileSync(fileURLToPath(new URL("../../hooks/hooks.json", import.meta.url)), "utf8")).hooks.PostToolUse[0].matcher;
+  for (const tool of ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"]) {
+    assert.match(tool, new RegExp("^(" + matcher + ")$"), tool);
+    const s = await setup(t);
+    await s.prompt();
+    s.edit(`by ${tool}`);
+    await s.patch(tool);
+    assert.match((await s.run("stop")).message ?? "", /^Codzee found/, tool);
+  }
+});
+
+test("a /codzee:fix task uses no review, and Claude isn't asked to announce one", async (t) => {
+  const s = await setup(t);
+  assert.equal((await s.run("prompt", { prompt: "/codzee:fix minor" })).out, "");
+  s.edit("fixed");
+  await s.patch();
+  assert.equal((await s.run("stop")).out, "");
+  assert.equal(s.codzee.started().length, 0);
+  // The fix's changes are the start of the next task, not reviewed with it.
+  assert.equal((await s.prompt()).out, COMING);
+  write(s.root, "other.js", "next task\n");
+  await s.patch("Write");
+  await s.run("stop");
+  assert.deepEqual(s.codzee.started()[0].body.files.map((x) => x.path), ["other.js"]);
+});
+
+test("a stop another hook blocked is still reviewed: the task may have changed more", async (t) => {
+  const s = await setup(t);
+  await s.prompt();
+  s.edit("two!");
+  await s.patch();
+  assert.match((await s.run("stop", { stop_hook_active: true })).message, /^Codzee found/);
 });
 
 test("a change made by a shell command and committed is reviewed with its commit", async (t) => {
