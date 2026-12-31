@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { fakeCodzee, filesIn, git, makeRepo, startBranch, tempDir, TOKEN, write } from "./helpers.js";
 
 const HOOK = fileURLToPath(new URL("../dist/hook.js", import.meta.url));
-const { COMING } = await import("../src/hook-text.js");
+const { COMING, FIXING } = await import("../src/hook-text.js");
 const FINDING = { file: "app.js", line: 2, startLine: null, severity: "major", category: "correctness", body: "Wrong value", suggestion: null };
 const done = (findings) => ({ status: "done", summary: "", message: null, findings });
 
@@ -112,7 +112,7 @@ test("every edit tool and shell tool in hooks.json counts, PowerShell too", asyn
 
 test("a /codzee:fix task uses no review, and Claude isn't asked to announce one", async (t) => {
   const s = await setup(t);
-  assert.equal((await s.run("prompt", { prompt: "/codzee:fix minor" })).out, "");
+  assert.equal((await s.run("prompt", { prompt: "/codzee:fix minor" })).out, FIXING);
   s.edit("fixed");
   await s.patch();
   assert.equal((await s.run("stop")).out, "");
@@ -157,7 +157,7 @@ test("only the command starts a fix: a mention in a sentence doesn't", async (t)
   assert.match((await s.run("stop")).message, /^Codzee found/);
   // On a line of its own, after other text (an editor can put the open file first), it does.
   const s2 = await setup(t);
-  assert.equal((await s2.run("prompt", { prompt: "src/app.js\n/codzee:fix minor" })).out, "");
+  assert.equal((await s2.run("prompt", { prompt: "src/app.js\n/codzee:fix minor" })).out, FIXING);
   s2.edit("fixed");
   await s2.patch();
   assert.equal((await s2.run("stop")).out, "");
@@ -194,7 +194,7 @@ test("a fix after a stopped task that only ran a command, changing nothing, uses
   const s = await setup(t);
   await s.prompt();
   await s.shell(); // stopped here: no Stop, and nothing changed
-  assert.equal((await s.run("prompt", { prompt: "/codzee:fix" })).out, "");
+  assert.equal((await s.run("prompt", { prompt: "/codzee:fix" })).out, FIXING);
   s.edit("fixed");
   await s.patch();
   assert.equal((await s.run("stop")).out, "");
@@ -267,7 +267,7 @@ test("a fix after a stopped task whose edits changed nothing here uses no review
   await s.prompt();
   write(s.root, "build/out.js", "generated\n");
   await s.patch(); // stopped here: no Stop
-  assert.equal((await s.run("prompt", { prompt: "/codzee:fix" })).out, "");
+  assert.equal((await s.run("prompt", { prompt: "/codzee:fix" })).out, FIXING);
   s.edit("fixed");
   await s.patch();
   assert.equal((await s.run("stop")).out, "");

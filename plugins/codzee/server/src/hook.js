@@ -14,7 +14,7 @@ import { realpathSync } from "node:fs";
 import { getSettings, getToken, getTurn, saveTurn, noReviewsLeft } from "./store.js";
 import { snapshot, changedByTask, taskLines, openRepo, hasRemote, NOTHING, NO_REMOTE } from "./changes.js";
 import { runReview, finishMessage, onChangedLines } from "./review.js";
-import { COMING } from "./hook-text.js";
+import { COMING, FIXING } from "./hook-text.js";
 
 // How long the end of a task may wait for the review. After that the user is told
 // the review is still running and how to see it later. hooks.json allows 180 s.
@@ -111,10 +111,11 @@ async function main() {
       saveTurn(session, { ...baseline(start ?? (await snapshot(cwd))), edited: false, ranBash: false, fixing, noRemoteSaid: running?.noRemoteSaid, startedAt: Date.now() });
     }
     const reviewing = keep ? !running.fixing : !fixing;
-    // Claude adds this output to its context. Not for a fix, not without a git remote (no review
-    // can run), and not while the account has no reviews left (known from the last time Codzee
-    // reported the usage): no review would follow.
-    if (reviewing && !noReviewsLeft(token) && (await hasRemote(repo))) await new Promise((r) => process.stdout.write(COMING, r));
+    // Claude adds this output to its context. Not without a git remote (no review can run), and not
+    // while the account has no reviews left (known from the last time Codzee reported the usage):
+    // no review would follow. A fix gets the opposite: no review follows it.
+    const out = !reviewing ? FIXING : !noReviewsLeft(token) && (await hasRemote(repo)) ? COMING : "";
+    if (out) await new Promise((r) => process.stdout.write(out, r));
     return;
   }
 

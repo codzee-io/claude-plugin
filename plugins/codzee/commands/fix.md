@@ -16,5 +16,6 @@ the severity word is the lowest severity to fix (default: `major`, which means c
    - If the finding has a `suggestion`, it is the replacement for those lines: apply it if it still fits;
      otherwise write the smallest correct fix yourself.
 3. Report what you fixed, what you skipped and why, and what is still open.
-4. Do not start a new Codzee review to check the fixes. Mention the user can run
+4. Do not start a new Codzee review to check the fixes. A `/codzee:fix` task is not reviewed: don't write that Codzee
+   is reviewing these changes, unless you were told in this task to end your answer with that line. Mention the user can run
    `/codzee:review` if they want one (it uses 1 editor review).
