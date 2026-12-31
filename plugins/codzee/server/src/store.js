@@ -68,9 +68,11 @@ function readSettings() {
 }
 
 /** Effective settings for a repository root (or for all repositories when root is null). */
-export function getSettings(root = null) {
+// `root` is the repository's main checkout (the same for all its worktrees). `checkout`, when it
+// differs, is this worktree's own folder: settings saved for it before 1.1.0 still count.
+export function getSettings(root = null, checkout = null) {
   const { all, repos } = readSettings();
-  const own = (root && repos[root]) || {};
+  const own = { ...((checkout && checkout !== root && repos[checkout]) || {}), ...((root && repos[root]) || {}) };
   const out = {};
   const source = {};
   for (const o of OPTIONS) {
@@ -120,6 +122,23 @@ export function getTurn(sessionId) {
 
 export function saveTurn(sessionId, state) {
   writeJSON(turnFile(sessionId), { ...state, at: Date.now() });
+}
+
+// No reviews left -----------------------------------------------------------------
+// { account, until }: the signed-in account had none left, until its monthly reset. Lets the
+// prompt hook skip asking Claude to announce a review, without asking Codzee. Kept per account (a hash of its token), so another sign-in isn't affected.
+const noneLeftFile = () => path.join(HOME, "no-reviews-left.json");
+
+export function noteReviewsLeft(token, me) {
+  if (!token || !me) return;
+  const until = Date.parse(me.resetsAt);
+  if (me.left <= 0 && Number.isFinite(until)) writeJSON(noneLeftFile(), { account: key(token), until });
+  else if (me.left > 0) fs.rmSync(noneLeftFile(), { force: true });
+}
+
+export function noReviewsLeft(token) {
+  const n = readJSON(noneLeftFile(), null);
+  return Boolean(token && n && n.account === key(token) && n.until > Date.now());
 }
 
 // Device sign-in in progress ---------------------------------------------------

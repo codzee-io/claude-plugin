@@ -10,11 +10,13 @@ otherwise it must be `all`, `committed` or `uncommitted`).
    and `path` set to the current working directory.
    - If it says the review is still running, call `get_review` until it is done.
    - If it reports an error (not signed in, no reviews left, nothing to review), show it and stop.
+   - If `status` is `failed`, say the review failed and show `message`: it is not counted. Never say "No issues
+     found" for a failed review. Stop.
 2. Check each finding against the actual code: read the lines it points at and drop
    any that are clearly wrong. Say how many you dropped and why.
 3. Show the findings grouped by severity (critical, major, minor), each with
    `file:line`, the category, what's wrong, and the suggested fix if there is one.
-4. If `files_left_out_as_secrets` is present, say those files were not sent.
+4. If `files_left_out_as_secrets` or `files_left_out_too_large` is present, say those files were not sent.
 5. End with the `reviews_left` line (and say no review was used if
    `reused_previous_review` is true), then ask whether to fix the findings
    (`/codzee:fix`).

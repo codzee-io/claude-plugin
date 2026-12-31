@@ -4,13 +4,14 @@
 // Runs editor reviews, which are limited per developer per month.
 import os from "node:os";
 import crypto from "node:crypto";
+import path from "node:path";
 import { spawn } from "node:child_process";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { WEB_URL, SIGNIN_SCHEME, CLIENT_NAME, VERSION } from "./config.js";
 import { api, usageLine, DEVICE_UNSUPPORTED } from "./api.js";
-import { openRepo, SCOPES } from "./changes.js";
+import { checkFolder, openRepo, SCOPES } from "./changes.js";
 import {
   getToken,
   setToken,
@@ -35,7 +36,6 @@ import { ChangeError } from "./changes.js";
 import { saveLastReview } from "./store.js";
 
 const TOOL_WAIT_MS = 4 * 60_000; // keep each tool call under ~4 minutes; get_review continues after
-const CODE_RE = /^[A-Za-z0-9_-]{20,200}$/;
 
 const text = (value) => ({
   content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
@@ -43,9 +43,9 @@ const text = (value) => ({
 const fail = (message) => ({ isError: true, content: [{ type: "text", text: message }] });
 
 function handle(fn) {
-  return async (args) => {
+  return async (args, extra) => {
     try {
-      return text(await fn(args ?? {}));
+      return text(await fn(args ?? {}, extra ?? {}));
     } catch (err) {
       if (err instanceof ReviewError || err instanceof ChangeError) return fail(err.message);
       return fail(`Unexpected error: ${err?.message ?? err}`);
@@ -74,32 +74,28 @@ function openBrowser(url) {
   }
 }
 
-// Accepts the bare code, or a link that carries ?code=...
-function parseCode(input) {
-  const trimmed = String(input ?? "").trim();
-  let code = trimmed;
-  const q = trimmed.indexOf("?");
-  if (q >= 0) code = new URLSearchParams(trimmed.slice(q + 1)).get("code") ?? "";
-  return CODE_RE.test(code) ? code : null;
-}
-
 function reviewResult({ review, usageText, cached }) {
   const findings = sortFindings(review.findings ?? []);
   return {
     review_id: review.id,
     status: review.status,
     scope: review.scope,
+    reviewed_at: review.savedAt,
     reused_previous_review: cached || undefined,
-    note: cached
-      ? "These changes were already reviewed, so the earlier result is shown and no review was used."
-      : review.status === "running"
-        ? "The review is still running. Call get_review in a minute to get the result."
-        : undefined,
+    note:
+      review.status === "failed"
+        ? "The review FAILED, so there are no findings: never say no issues were found. Show the message. A failed review is not counted."
+        : cached
+          ? "These changes were already reviewed, so the earlier result is shown and no review was used."
+          : review.status === "running"
+            ? "The review is still running. Call get_review in a minute to get the result."
+            : undefined,
     summary: review.summary,
     message: review.message,
     counts: countBySeverity(findings),
     findings,
     files_left_out_as_secrets: review.leftOut?.length ? review.leftOut : undefined,
+    files_left_out_too_large: review.leftOutLarge?.length ? review.leftOutLarge : undefined,
     reviews_left: usageText ?? "unknown",
   };
 }
@@ -122,6 +118,17 @@ async function signedInResult(token) {
   };
 }
 
+const CODE_RE = /^[A-Za-z0-9_-]{20,200}$/;
+
+// Accepts the bare code, or a link that carries ?code=...
+function parseCode(input) {
+  const trimmed = String(input ?? "").trim();
+  let code = trimmed;
+  const q = trimmed.indexOf("?");
+  if (q >= 0) code = new URLSearchParams(trimmed.slice(q + 1)).get("code") ?? "";
+  return CODE_RE.test(code) ? code : null;
+}
+
 // Someone could start a sign-in and send another person the link with their code: if that person
 // clicked Connect, the sender's Claude Code would be signed in to their workspace.
 const SHARE_WARNING = "Never share this code or link with anyone. Codzee will never send you one.";
@@ -133,7 +140,8 @@ server.registerTool(
     description:
       "Start signing in to Codzee and open the sign-in page in the browser. " +
       "If the result's method is 'device': show the user the url and user_code, then call wait_for_sign_in right away (nothing is pasted back). " +
-      "If the method is 'code': ask the user to sign in, copy the one-time code the page shows and paste it here, then call finish_sign_in with it.",
+      "If the method is 'code': ask the user to sign in, copy the one-time code the page shows and paste it here, then call finish_sign_in with it. " +
+      "Only call this when the user asked to sign in to Codzee.",
     inputSchema: {},
   },
   handle(async () => {
@@ -143,6 +151,7 @@ server.registerTool(
     const start = await api.deviceStart(deviceName());
     if (start.ok) {
       const d = start.value;
+      if (activeWait) activeWait.cancelled = true; // an older code's wait stops; it no longer owns the pending file
       const url = d.verificationUriComplete || d.verificationUri;
       savePendingSignIn({
         deviceCode: d.deviceCode,
@@ -165,6 +174,7 @@ server.registerTool(
     if (!DEVICE_UNSUPPORTED.has(start.status)) throw new ReviewError(start.message);
 
     // This Codzee has no device sign-in yet: one-time code pasted into Claude Code.
+    if (activeWait) activeWait.cancelled = true;
     clearPendingSignIn();
     const state = crypto.randomBytes(32).toString("base64url");
     const url = `${WEB_URL}/editor/connect?${new URLSearchParams({ state, scheme: SIGNIN_SCHEME })}`;
@@ -188,38 +198,98 @@ server.registerTool(
       "Waits up to 4 minutes per call; if the result's status is 'waiting', call it again.",
     inputSchema: {},
   },
-  handle(async () => {
+  handle(async (_args, { signal }) => {
     const pending = getPendingSignIn();
-    if (!pending) throw new ReviewError("No sign-in is in progress, or it expired. Run /codzee:login to start again.");
+    if (!pending) {
+      // An earlier wait may have finished the sign-in after its call was given up.
+      const token = getToken();
+      if (token && signInDoneAt > Date.now() - 15 * 60_000) return await signedInResult(token);
+      throw new ReviewError("No sign-in is in progress, or it expired. Run /codzee:login to start again.");
+    }
+    // One wait per sign-in: a second call (after a timeout or a retry) joins the running one
+    // instead of polling the same code in parallel, which Codzee answers with slow_down and,
+    // after Connect, with "expired" for the loser.
+    if (!activeWait || activeWait.deviceCode !== pending.deviceCode || activeWait.cancelled) {
+      const wait = { deviceCode: pending.deviceCode, cancelled: false, waiters: 0 };
+      wait.promise = waitForConnect(pending, wait).finally(() => {
+        if (activeWait === wait) activeWait = null;
+      });
+      activeWait = wait;
+    }
+    const wait = activeWait;
+    wait.waiters++;
+    // When every call waiting on it was cancelled by Claude Code, stop polling, so nothing keeps running unseen.
+    let left = false;
+    const leave = () => {
+      if (left) return;
+      left = true;
+      if (--wait.waiters === 0) wait.cancelled = true;
+    };
+    signal?.addEventListener?.("abort", leave, { once: true });
+    try {
+      return await wait.promise;
+    } finally {
+      signal?.removeEventListener?.("abort", leave);
+      if (!left) {
+        left = true;
+        wait.waiters--;
+      }
+    }
+  })
+);
+
+let activeWait = null;
+let signInDoneAt = 0;
+
+// The pending sign-in file belongs to the newest code: a wait only changes or clears its own.
+const ownsPending = (deviceCode) => getPendingSignIn()?.deviceCode === deviceCode;
+const clearOwnPending = (deviceCode) => {
+  if (ownsPending(deviceCode)) clearPendingSignIn();
+};
+
+async function waitForConnect(pending, wait) {
+  {
+    const tokenBefore = getToken();
     let interval = pending.interval * 1000;
     let retries = 0;
     const until = Math.min(Date.now() + SIGN_IN_WAIT_MS, pending.expiresAt);
-    while (Date.now() < until) {
+    while (Date.now() < until && !wait.cancelled) {
       await sleep(interval);
+      if (wait.cancelled) break;
       const r = await api.deviceToken(pending.deviceCode);
       if (r.state === "done") {
         setToken(r.token);
-        clearPendingSignIn();
+        clearOwnPending(pending.deviceCode);
+        signInDoneAt = Date.now();
         return await signedInResult(r.token);
       }
       if (r.state === "pending") continue;
       if (r.state === "slow_down") {
-        interval += 5000;
+        // Keep the slower pace for later calls too, up to once a minute.
+        interval = Math.min(interval + 5000, 60_000);
+        if (ownsPending(pending.deviceCode)) savePendingSignIn({ ...pending, interval: interval / 1000 });
         continue;
       }
       if (r.state === "expired") {
-        clearPendingSignIn();
+        // Another Claude Code window may have finished this sign-in with the same code: then a new
+        // token was saved meanwhile. An old token from before this sign-in doesn't count.
+        const token = getToken();
+        if (token && token !== tokenBefore) return await signedInResult(token);
+        clearOwnPending(pending.deviceCode);
         throw new ReviewError("The sign-in code expired before it was confirmed. Run /codzee:login to get a new one.");
       }
       if (r.state === "denied") {
-        clearPendingSignIn();
+        clearOwnPending(pending.deviceCode);
         throw new ReviewError("The sign-in was cancelled on the Codzee page. Run /codzee:login to try again.");
       }
       if (r.state === "retry" && ++retries < 6) continue;
       throw new ReviewError(r.message);
     }
+    if (wait.cancelled && !ownsPending(pending.deviceCode)) {
+      throw new ReviewError("A newer sign-in was started. Call wait_for_sign_in again to wait for it.");
+    }
     if (Date.now() >= pending.expiresAt) {
-      clearPendingSignIn();
+      clearOwnPending(pending.deviceCode);
       throw new ReviewError("The sign-in code expired before it was confirmed. Run /codzee:login to get a new one.");
     }
     return {
@@ -228,8 +298,8 @@ server.registerTool(
       user_code: pending.userCode,
       next_step: "Still waiting for Connect on the Codzee page. Call wait_for_sign_in again.",
     };
-  })
-);
+  }
+}
 
 server.registerTool(
   "finish_sign_in",
@@ -253,7 +323,7 @@ server.registerTool(
   "sign_out",
   {
     title: "Sign out of Codzee",
-    description: "End this computer's Codzee sign-in, on Codzee and locally.",
+    description: "End this computer's Codzee sign-in, on Codzee and locally. Only call this when the user asked to sign out.",
     inputSchema: {},
   },
   handle(async () => {
@@ -270,40 +340,51 @@ server.registerTool(
 );
 
 // Status and settings --------------------------------------------------------
-const PATH_ARG = z
-  .string()
-  .optional()
-  .describe("Absolute path inside the repository; defaults to the current working directory");
+// Claude Code starts this server in the project folder, which is the default.
+const PATH_ARG = z.string().optional().describe("Absolute path inside the repository; defaults to the current working directory");
 
-// The repository root for a path, or null when it isn't inside a git repository.
-async function repoRoot(path) {
+function folder(dir) {
+  if (!dir) return process.cwd();
+  if (!path.isAbsolute(dir)) throw new ChangeError("Give an absolute path inside the repository.");
+  checkFolder(dir);
+  return dir;
+}
+
+// The repository for a path ({ root, settingsRoot }), or null when it isn't inside a git repository.
+async function repoAt(dir) {
+  const at = folder(dir);
   try {
-    return (await openRepo(path || process.cwd())).root;
+    return await openRepo(at);
   } catch {
     return null;
   }
 }
 
-function describeSettings(settings, root) {
+// Settings are kept for the repository's main checkout, so they apply in all its worktrees too.
+const settingsFor = (repo) => (repo ? getSettings(repo.settingsRoot, repo.root) : getSettings(null));
+const shownRoot = (repo) => repo?.settingsRoot ?? null;
+
+const describeSettings = (settings, root) => {
   return {
     repository: root ?? "(not in a git repository: showing the settings for all repositories)",
     autoReview: settings.autoReview,
     reviewOnFinish: settings.reviewOnFinish,
     set_for: settings.source,
   };
-}
+};
 
 server.registerTool(
   "status",
   {
     title: "Codzee status",
     description: "Show the Codzee account, how many editor reviews are left this month, and the plugin settings for this repository. Does not use a review.",
+    annotations: { readOnlyHint: true },
     inputSchema: { path: PATH_ARG },
   },
-  handle(async ({ path }) => {
+  handle(async ({ path: dir }) => {
+    const repo = await repoAt(dir);
     const token = getToken();
-    const root = await repoRoot(path);
-    const settings = describeSettings(getSettings(root), root);
+    const settings = describeSettings(settingsFor(repo), shownRoot(repo));
     if (!token) return { signed_in: false, next_step: "Run /codzee:login to sign in.", settings };
     const me = await getUsage(token);
     return {
@@ -325,12 +406,13 @@ server.registerTool(
   {
     title: "Get Codzee settings",
     description:
-      "Read the plugin settings for this repository: autoReview (Claude may start a Codzee review by itself) and reviewOnFinish (review once when a task in which Claude changed code finishes). Both are off by default. set_for says whether each value comes from this repository, all repositories, or the default.",
+      "Read the plugin settings for this repository: autoReview (Claude may start a Codzee review by itself) and reviewOnFinish (one Codzee review when a task in which Claude changed code finishes). Both are off by default. Works without a Codzee sign-in and sends nothing to Codzee. set_for says whether each value comes from this repository, all repositories, or the default.",
+    annotations: { readOnlyHint: true },
     inputSchema: { path: PATH_ARG },
   },
-  handle(async ({ path }) => {
-    const root = await repoRoot(path);
-    return describeSettings(getSettings(root), root);
+  handle(async ({ path: dir }) => {
+    const repo = await repoAt(dir);
+    return describeSettings(settingsFor(repo), shownRoot(repo));
   })
 );
 
@@ -339,7 +421,7 @@ server.registerTool(
   {
     title: "Change Codzee settings",
     description:
-      "Turn autoReview and/or reviewOnFinish on or off, for this repository (default) or, with everywhere: true, for all repositories. A repository's own setting wins over the all-repositories one. Only call this when the user asks to change a setting.",
+      "Turn autoReview and/or reviewOnFinish on or off for this repository (default) or, with everywhere: true, for all repositories. A repository's own setting wins over the all-repositories one. Only call this when the user asks to change a setting.",
     inputSchema: {
       autoReview: z.boolean().optional(),
       reviewOnFinish: z.boolean().optional(),
@@ -347,17 +429,17 @@ server.registerTool(
       path: PATH_ARG,
     },
   },
-  handle(async ({ autoReview, reviewOnFinish, everywhere = false, path }) => {
-    const root = everywhere ? null : await repoRoot(path);
+  handle(async ({ autoReview, reviewOnFinish, everywhere = false, path: dir }) => {
+    const here = await repoAt(dir);
+    const root = everywhere ? null : shownRoot(here);
     if (!everywhere && !root) {
       throw new ReviewError("This folder isn't inside a git repository. Use everywhere: true to change the setting for all repositories.");
     }
     const updated = updateSettings({ autoReview, reviewOnFinish }, root);
-    const here = await repoRoot(path);
     return {
       changed_for: everywhere ? "all repositories" : root,
-      settings: describeSettings(here ? getSettings(here) : updated, here),
-      note: "Each review uses one of the developer's monthly editor reviews (the limit comes from the account; status shows it).",
+      settings: describeSettings(here ? settingsFor(here) : updated, shownRoot(here)),
+      note: "Each Codzee review uses one of the developer's monthly editor reviews (the limit comes from the account; status shows it).",
     };
   })
 );
@@ -373,19 +455,19 @@ server.registerTool(
       "Review at most once per task, after all changes are made, never after each edit. " +
       "Files that look like they hold secrets (.env, *.pem, *.key, id_rsa, .npmrc, credentials.json, ...), binaries and symlinks are never sent; the result lists them in files_left_out_as_secrets.",
     inputSchema: {
-      path: z.string().optional().describe("Absolute path inside the repository; defaults to the current working directory"),
+      path: PATH_ARG,
       scope: z.enum(SCOPES).default("all").describe("all = everything since the branch left the default branch; committed = commits on the branch; uncommitted = staged, unstaged and new files"),
       trigger: z.enum(["user", "auto"]).default("auto"),
     },
   },
-  handle(async ({ path, scope = "all", trigger = "auto" }) => {
-    if (trigger === "auto" && !getSettings(await repoRoot(path)).autoReview) {
+  handle(async ({ path: dir, scope = "all", trigger = "auto" }) => {
+    if (trigger === "auto" && !settingsFor(await repoAt(dir)).autoReview) {
       throw new ReviewError(
         "Automatic Codzee reviews are off, to save the monthly review limit. Don't start a Codzee review now. " +
           "Tell the user they can run /codzee:review, or turn automatic reviews on for this repository with /codzee:settings auto-review on."
       );
     }
-    const result = await runReview({ dir: path || process.cwd(), scope, maxWaitMs: TOOL_WAIT_MS });
+    const result = await runReview({ dir: folder(dir), scope, maxWaitMs: TOOL_WAIT_MS });
     return reviewResult(result);
   })
 );
@@ -395,15 +477,18 @@ server.registerTool(
   {
     title: "Get a Codzee review",
     description: "Get the findings of a Codzee review: by ID, or the latest review of this repository. Does not use a review.",
+    annotations: { readOnlyHint: true },
     inputSchema: {
       review_id: z.string().optional(),
-      path: z.string().optional().describe("Absolute path inside the repository; defaults to the current working directory"),
+      path: PATH_ARG,
     },
   },
-  handle(async ({ review_id, path }) => {
+  handle(async ({ review_id, path: dir }) => {
     const token = requireToken();
-    const { root } = await openRepo(path || process.cwd());
-    const last = getLastReview(root);
+    // With an ID, the folder only matters for the files left out, so it may be outside a repository.
+    const repo = review_id ? await repoAt(dir) : await openRepo(folder(dir));
+    const root = repo?.root ?? null;
+    const last = root ? getLastReview(root) : null;
     const id = review_id || last?.id;
     if (!id) throw new ReviewError("No Codzee review yet for this repository. Run /codzee:review first.");
 
@@ -414,7 +499,8 @@ server.registerTool(
       const r = await api.getReview(token, id);
       if (!r.ok) throw new ReviewError(r.message);
       review = r.value.status === "running" ? await waitForReview(token, id, TOOL_WAIT_MS) : r.value;
-      review = { ...review, id, scope: last?.id === id ? last.scope : undefined, leftOut: last?.id === id ? last.leftOut : [] };
+      const mine = last?.id === id;
+      review = { ...review, id, scope: mine ? last.scope : undefined, leftOut: mine ? last.leftOut : [], leftOutLarge: mine ? last.leftOutLarge : [] };
       if (last && last.id === id) saveLastReview(root, { ...last, ...review });
     }
     const usage = await getUsage(token).catch(() => null);

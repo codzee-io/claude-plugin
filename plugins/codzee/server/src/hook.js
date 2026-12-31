@@ -1,21 +1,23 @@
 // Hooks for "review on finish" (off by default; can be turned on per repository).
 //
-//   node hook.js prompt   UserPromptSubmit: remember the code (and HEAD) when a task starts.
+//   node hook.js prompt   UserPromptSubmit: remember the working tree (and HEAD) when a task starts,
+//                         and ask Claude to say in its answer that a review follows if it changes files.
 //   node hook.js tool     PostToolUse: remember that Claude itself edited files or ran a command.
 //   node hook.js stop     Stop: if Claude changed code during the task, run ONE Codzee review
-//                         and show the findings to the user, with the reviews left.
+//                         of the files the task changed, and show a short list of findings.
 //
-// Never reviews after each edit, never for a task in which only the user changed files,
-// never twice for the same changes, and never blocks Claude. Prints nothing unless it
-// has something to report.
-import { getSettings, getToken, getTurn, saveTurn } from "./store.js";
-import { fingerprint, openRepo, NOTHING } from "./changes.js";
-import { runReview, sortFindings, countBySeverity, findingLine } from "./review.js";
+// Never reviews after each edit, never the user's own changes from before the task, never
+// for a branch switch, pull or rebase, never twice for the same changes, and never blocks
+// Claude. Shows the user nothing unless it has something to report.
+import { getSettings, getToken, getTurn, saveTurn, noReviewsLeft } from "./store.js";
+import { snapshot, changedByTask, taskLines, openRepo, NOTHING } from "./changes.js";
+import { runReview, finishMessage, onChangedLines } from "./review.js";
+import { COMING } from "./hook-text.js";
 
 // How long the end of a task may wait for the review. After that the user is told
 // the review is still running and how to see it later. hooks.json allows 180 s.
 const WAIT_MS = Math.min(Number(process.env.CODZEE_FINISH_WAIT_MS) || 120_000, 170_000);
-const MAX_LISTED = 15;
+// Claude edits files with these tools; Bash runs shell commands.
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
 async function readStdin() {
@@ -31,30 +33,38 @@ async function readStdin() {
 // Wait for the write to flush: on macOS a pipe write can still be pending at exit.
 const say = (obj) => new Promise((resolve) => process.stdout.write(JSON.stringify(obj), resolve));
 
+const baseline = (snap) => ({ root: snap.root, head: snap.head, files: snap.files, fingerprint: snap.fingerprint });
+
 async function main() {
   const event = process.argv[2];
   const input = await readStdin();
-  if (!getToken()) return;
+  const token = getToken();
+  if (!token) return;
 
   const cwd = input.cwd || process.cwd();
-  let root;
+  let repo;
   try {
-    root = (await openRepo(cwd)).root;
+    repo = await openRepo(cwd);
   } catch {
     return; // not a git repository, or git missing: nothing to do
   }
-  if (!getSettings(root).reviewOnFinish) return;
+  // Settings are kept per repository, the same for all its worktrees.
+  if (!getSettings(repo.settingsRoot, repo.root).reviewOnFinish) return;
 
   const session = input.session_id;
 
   if (event === "prompt") {
-    const snap = await fingerprint(cwd);
-    saveTurn(session, { root: snap.root, fingerprint: snap.fingerprint, head: snap.head, edited: false, ranBash: false });
-    return; // stdout must stay empty: it would be added to Claude's context
+    const running = getTurn(session);
+    const keep = running && running.root === repo.root && running.files && (running.edited || running.ranBash);
+    if (!keep) saveTurn(session, { ...baseline(await snapshot(cwd)), edited: false, ranBash: false, startedAt: Date.now() });
+    // Claude adds this output to its context. Not while the account has no reviews left (known
+    // from the last time Codzee reported the usage): no review would follow.
+    if (!noReviewsLeft(token)) await new Promise((r) => process.stdout.write(COMING, r));
+    return;
   }
 
   const turn = getTurn(session);
-  if (!turn || turn.root !== root) return;
+  if (!turn || turn.root !== repo.root) return;
 
   if (event === "tool") {
     const name = input.tool_name;
@@ -67,19 +77,20 @@ async function main() {
 
   if (event !== "stop" || input.stop_hook_active) return;
 
-  // Only a task in which Claude edited files or ran commands, and the code changed.
+  // Only a task in which Claude edited files or ran commands (a command can write files too).
   if (!turn.edited && !turn.ranBash) return;
-  const snap = await fingerprint(cwd);
-  if (snap.fingerprint === turn.fingerprint) return;
-  saveTurn(session, { ...turn, fingerprint: snap.fingerprint, head: snap.head, edited: false, ranBash: false });
+  const task = await changedByTask(cwd, turn, turn.startedAt ?? turn.at ?? Date.now());
+  // Whatever happens next, the end of this task is the start of the next one.
+  saveTurn(session, { ...baseline(task.now), edited: false, ranBash: false, startedAt: Date.now() });
+  if (task.unknownStart || task.paths.length === 0) return;
 
   // Commits made during the task are only in "all"; otherwise the uncommitted changes.
-  const committedDuringTask = turn.head && snap.head && turn.head !== snap.head;
-  const scope = committedDuringTask ? "all" : "uncommitted";
+  const scope = task.committed ? "all" : "uncommitted";
+  const what = task.committed ? "this task's changes and commits" : "this task's changes";
 
   let result;
   try {
-    result = await runReview({ dir: cwd, scope, maxWaitMs: WAIT_MS });
+    result = await runReview({ dir: cwd, scope, maxWaitMs: WAIT_MS, only: task.paths });
   } catch (err) {
     const msg = String(err?.message ?? err);
     if (msg.startsWith(NOTHING) || msg === "No uncommitted changes") return;
@@ -90,11 +101,10 @@ async function main() {
   const { review, usageText, cached } = result;
   if (cached) return; // these exact changes were already reviewed and reported
   const left = usageText ? `\n${usageText}.` : "";
-  const what = committedDuringTask ? "this task's changes and commits" : "this task's changes";
 
   if (review.status === "running") {
     await say({
-      systemMessage: `Codzee is still reviewing ${what} (review ${review.id}). Run /codzee:fix ${review.id} in a minute to see the findings.${left}`,
+      systemMessage: `Codzee is still reviewing ${what}. Run /codzee:show in a minute to see the findings.${left}`,
     });
     return;
   }
@@ -103,26 +113,13 @@ async function main() {
     return;
   }
 
-  const findings = sortFindings(review.findings);
-  const c = countBySeverity(findings);
-  if (findings.length === 0) {
-    await say({ systemMessage: `Codzee reviewed ${what}: no issues found.${left}` });
-    return;
-  }
-
-  // Shown to the user only. Claude is not made to continue: the user decides
-  // whether to fix, and /codzee:fix reads this review without using another one.
-  const listed = findings.slice(0, MAX_LISTED).map(findingLine).join("\n");
-  const more = findings.length > MAX_LISTED ? `\n…and ${findings.length - MAX_LISTED} more.` : "";
-  const fixHint =
-    c.critical + c.major > 0
-      ? `Run /codzee:fix ${review.id} to fix the critical and major ones.`
-      : `Run /codzee:fix ${review.id} minor to fix them.`;
-  await say({
-    systemMessage:
-      `Codzee reviewed ${what} (review ${review.id}): ` +
-      `${c.critical} critical, ${c.major} major, ${c.minor} minor\n${listed}${more}\n${fixHint}${left}`,
-  });
+  // Shown to the user only. Claude is not made to continue: the user decides whether to
+  // look (/codzee:show) or fix (/codzee:fix), and neither uses another review.
+  // Only findings on lines the task changed: the review covers whole files, which can hold an
+  // earlier task's or the user's own changes. /codzee:show still lists every finding.
+  const lines = await taskLines(cwd, task, (review.findings ?? []).map((f) => f.file)).catch(() => ({}));
+  const { kept, outside } = onChangedLines(review.findings, lines);
+  await say({ systemMessage: finishMessage({ ...review, findings: kept }, what, usageText, { outside }) });
 }
 
 main()
