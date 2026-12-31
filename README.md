@@ -8,7 +8,7 @@ the browser, then review before you push.
 In Claude Code:
 
 ```
-/plugin marketplace add codzee-io/claude-plugins
+/plugin marketplace add codzee-io/claude-plugin
 /plugin install codzee@codzee
 ```
 
@@ -20,7 +20,7 @@ Then run `/codzee:login`. Your browser opens Codzee:
 - **Otherwise:** sign in, choose the workspace, click Connect, copy the sign-in code and paste it
   into Claude Code. The code works once, for 10 minutes.
 
-No API key needed. What codzee.io needs for device sign-in: [docs/device-sign-in.md](https://github.com/codzee-io/claude-plugins/blob/main/docs/device-sign-in.md).
+No API key needed. What codzee.io needs for device sign-in: [docs/device-sign-in.md](https://github.com/codzee-io/claude-plugin/blob/main/docs/device-sign-in.md).
 
 ## Commands
 
@@ -30,6 +30,7 @@ No API key needed. What codzee.io needs for device sign-in: [docs/device-sign-in
 | `/codzee:logout` | Sign out, on Codzee and on this computer | No |
 | `/codzee:status` | Account, editor reviews left this month, settings | No |
 | `/codzee:review [all\|committed\|uncommitted]` | Review your changes (default `all`) | **Yes, 1** |
+| `/codzee:show [review-id]` | Show every finding of the latest (or a given) review in full | No |
 | `/codzee:fix [review-id] [critical\|major\|minor]` | Fix the findings of the latest (or a given) review | No |
 | `/codzee:settings [auto-review\|review-on-finish] [on\|off] [everywhere]` | Turn the automatic options on or off, for this repo or all | No |
 
@@ -54,17 +55,27 @@ Each can be turned on for one repository, or for all of them with `everywhere`
 - **Automatic reviews** (`/codzee:settings auto-review on [everywhere]`): when you ask Claude to
   review your code, it may start a Codzee review itself, once per task, after the changes are done.
 - **Review on finish** (`/codzee:settings review-on-finish on [everywhere]`): when a task in which
-  Claude changed code finishes, Codzee reviews those changes **once**, including any commits Claude
-  made during the task. Never after each edit, never for changes only you made, never twice for the
-  same changes. The findings are shown to you with the reviews left; you decide whether to run
-  `/codzee:fix`. If the review takes more than about 2 minutes, you get its ID to check later.
+  Claude changed code finishes, Codzee reviews the files that task changed **once**, including any
+  commits Claude made during the task, and shows a short list: one line per finding on the lines the
+  task changed (findings elsewhere in those files are counted, and `/codzee:show` lists them all).
+  Claude ends its answer with a line saying the review is running, since the findings arrive about a
+  minute after it answers. Never after each edit, never for changes you made before the task (unless
+  Claude commits them), never for a branch switch or pull, never twice for the same changes, and never for the fixes
+  `/codzee:fix` makes. You decide whether to run `/codzee:fix`. If the review takes more than about 2 minutes, `/codzee:show` shows it later.
 
 ## What is sent
 
 The diff of the chosen changes, the full contents of the
 changed files (including new files git doesn't track yet), and the repository's remote address
-with any password or token removed. Files that look like they hold secrets (`.env`, `*.pem`,
-`id_rsa`, `.npmrc`, …), binary files and symlinks are never sent.
+with any password or token removed. Files whose names show they usually hold secrets (`.env`,
+`prod.env`, `*.pem`, `id_rsa`, `.npmrc`, `secrets.yml`, `*.tfvars`, …), binary files and symlinks are
+never sent. The filter goes by file name only: a password written into a normal source file is sent
+with that file. A file over 5 MB, or with a diff over 100,000 characters, is left out and named, and
+the rest is reviewed.
+
+For review on finish, the plugin also stores a copy of each file that differs from HEAD when a task starts or ends (your own uncommitted files too) in the repository's
+own git object store (as `git stash` does; not for secret-looking files, files over 5 MB, or past
+200 files or 20 MB per task), so it can tell which lines the task changed. Nothing from it is sent.
 
 The sign-in token is stored in `~/.codzee/claude-code/token`, readable only by you, and is never
 shown to Claude. You can see and revoke each signed-in editor in Codzee under
@@ -84,7 +95,7 @@ Settings → Your account.
 
 - Node.js 18 or newer, and git, on your `PATH`
 - A Codzee account and workspace; the repository must be connected to Codzee
-  (found from the `origin` or `upstream` remote)
+  (found from its git remotes: `origin` first, then `upstream`, then any other)
 
 ## Development
 

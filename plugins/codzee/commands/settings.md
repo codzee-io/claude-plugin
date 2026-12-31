@@ -18,10 +18,11 @@ After a change, say whether it applies to this repository or to all repositories
 settings, and explain in one line each:
 - **Automatic reviews**: Claude may start a Codzee review by itself when you ask it to review code,
   once per task after the changes are done.
-- **Review on finish**: when a task in which Claude changed code finishes, Codzee reviews
-  those changes once (including any commits Claude made) and shows what it found. Never after
-  each edit, never for changes only you made, never twice for the same changes. If the
-  review takes more than about 2 minutes, you get its ID to check later with `/codzee:fix`.
+- **Review on finish**: when a task in which Claude changed code finishes, Codzee reviews the
+  files that task changed once (including any commits Claude made) and shows a short list of the
+  findings on the lines it changed. `/codzee:show` shows them in full. Never after each edit, never
+  for changes you made before the task (unless Claude commits them), never for a branch switch or pull, never twice for the same
+  changes. If the review takes more than about 2 minutes, `/codzee:show` shows it later.
 
 Both are off by default, because each review uses one of your monthly editor reviews
 (the limit comes from the account). Then call `status` and show the `reviews_left` line.
