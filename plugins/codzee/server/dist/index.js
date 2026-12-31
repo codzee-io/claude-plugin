@@ -36679,7 +36679,7 @@ var API_URL = safeOrigin(process.env.CODZEE_API_URL, DEFAULT_API);
 var WEB_URL = safeOrigin(process.env.CODZEE_WEB_URL, DEFAULT_WEB);
 var SIGNIN_SCHEME = /^[a-z][a-z0-9+.-]{0,40}$/.test(process.env.CODZEE_SIGNIN_SCHEME ?? "") ? process.env.CODZEE_SIGNIN_SCHEME : "claude-code";
 var CLIENT_NAME = "Claude Code";
-var VERSION = "1.3.0";
+var VERSION = "1.3.1";
 
 // src/api.js
 var NOT_SIGNED_IN = "Not signed in to Codzee. Run /codzee:login to sign in.";
